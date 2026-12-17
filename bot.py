@@ -27,6 +27,11 @@ from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TIMEZONE
 import db
 from reminder_parser import parse_reminder
 from brsm import format_brsm_fuel_report
+from voice import (
+    VoiceTranscriptionError,
+    VoiceUnintelligibleError,
+    transcribe_telegram_voice,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -112,6 +117,18 @@ def send_message(
         return False
 
 
+def send_chat_action(chat_id: int, action: str = "typing"):
+    """Надсилає індикатор дії (наприклад, 'typing') у чат Telegram."""
+    try:
+        requests.post(
+            f"{API_BASE}/sendChatAction",
+            json={"chat_id": chat_id, "action": action},
+            timeout=(3, 5),
+        )
+    except Exception:
+        pass
+
+
 def format_delta_ua(target_dt: datetime, base_dt: datetime) -> str:
     diff = target_dt - base_dt
     total_seconds = int(diff.total_seconds())
@@ -136,14 +153,24 @@ def format_delta_ua(target_dt: datetime, base_dt: datetime) -> str:
     return "через " + " ".join(parts)
 
 
-def handle_reminder_text(chat_id: int, text: str):
+def handle_reminder_text(
+    chat_id: int,
+    text: str,
+    voice_transcript: Optional[str] = None,
+):
     now = datetime.now(KYIV)
     action, target_dt = parse_reminder(text, now)
+    voice_prefix = (
+        f"🎤 <i>Розпізнано: «{html.escape(voice_transcript)}»</i>\n\n"
+        if voice_transcript
+        else ""
+    )
 
     if not action or not target_dt:
         help_msg = (
+            f"{voice_prefix}"
             "🤔 <b>Не вдалося розпізнати дату або час.</b>\n\n"
-            "Спробуйте написати, наприклад:\n"
+            "Спробуйте написати або надиктувати, наприклад:\n"
             "• <i>Нагадай поміняти гуму в п'ятницю о 14:00</i>\n"
             "• <i>Нагадай на 15:00 зустріч</i>\n"
             "• <i>Нагадай випити ліки через 40 хв</i>\n"
@@ -170,6 +197,7 @@ def handle_reminder_text(chat_id: int, text: str):
     delta_str = format_delta_ua(target_dt, now)
 
     confirm_msg = (
+        f"{voice_prefix}"
         f"✅ <b>Нагадування встановлено!</b>\n\n"
         f"📌 <b>Справа:</b> {html.escape(action)}\n"
         f"⏰ <b>Коли:</b> {dt_formatted} ({w_name})\n"
@@ -220,32 +248,35 @@ def handle_delete_reminder(chat_id: int, text: str):
         send_message(chat_id, f"⚠️ Нагадування №{rem_id} не знайдено або вже виконано.")
 
 
-def handle_incoming_message(msg: dict):
-    chat = msg.get("chat", {})
-    chat_id = chat.get("id")
-    text = msg.get("text", "").strip()
-
-    if not chat_id or not text:
+def process_user_text(
+    chat_id: int,
+    text: str,
+    voice_transcript: Optional[str] = None,
+):
+    text = text.strip()
+    if not text:
         return
 
-    logger.info(f"Отримано повідомлення від {chat_id}: {text}")
+    normalized_cmd = text.lower().rstrip(".!?,:; ")
 
     # Команда /start або /help
     if text.startswith("/start") or text.startswith("/help"):
         welcome = (
             "👋 <b>Привіт! Я ваш особистий київський помічник.</b>\n\n"
             "⏰ <b>Розумні нагадування людською мовою:</b>\n"
-            "Просто напишіть мені будь-яку фразу, наприклад:\n"
+            "Напишіть або <b>надиктуйте голосовим</b> будь-яку фразу, наприклад:\n"
             "• <i>Нагадай на 15:00</i>\n"
             "• <i>Нагадай поміняти гуму в п'ятницю о 14:00</i>\n"
             "• <i>Нагадай випити ліки через 40 хв</i>\n"
             "• <i>Нагадай завтра о 10:30 подзвонити лікарю</i>\n"
             "• <i>через 15 хвилин вимкнути духовку</i>\n\n"
+            "🎤 <b>Голосові повідомлення:</b>\n"
+            "• Просто надішліть голосове в чат — я розпізнаю текст і створю нагадування (або виконаю команду, напр. «затори зараз»)\n\n"
             "🚗 <b>Затори та навігація (на вимогу):</b>\n"
             "• Натисніть кнопку <b>«🚗 Затори зараз»</b> у будь-який момент\n"
             "• Або швидкі кнопки: <b>«🌅 На роботу»</b> / <b>«🌇 Додому»</b>\n\n"
             "⛽ <b>БРСМ-Нафта:</b>\n"
-            "• Натисніть <b>«⛽ Пальне БРСМ»</b> для перегляду актуальних цін та наявності на АЗК біля маршруту\n\n"
+            "• Натисніть <b>«⛽ Пальне БРСМ»</b> для перегляду актуальних цін та наявності на АЗК на Жуковського\n\n"
             "📋 <b>Керування нагадуваннями:</b>\n"
             "• <b>«📋 Мої нагадування»</b> або <code>/list</code>\n"
             "• <code>/del ID</code> — скасувати нагадування"
@@ -254,33 +285,44 @@ def handle_incoming_message(msg: dict):
         return
 
     # Перевірка цін та АЗК БРСМ
-    if text in ["⛽ Пальне БРСМ", "/brsm", "/fuel", "брсм", "пальне", "бензин", "газ"]:
+    if text in ["⛽ Пальне БРСМ", "/brsm", "/fuel"] or normalized_cmd in [
+        "пальне брсм",
+        "брсм",
+        "пальне",
+        "бензин",
+        "газ",
+    ]:
+        if voice_transcript:
+            send_message(chat_id, f"🎤 <i>Розпізнано: «{html.escape(voice_transcript)}»</i>")
         report_text, buttons = format_brsm_fuel_report()
         reply_markup = {"inline_keyboard": buttons} if buttons else None
         send_message(chat_id, report_text, reply_markup=reply_markup)
         return
 
     # Кнопки заторів
-    if text in ["🚗 Затори зараз", "/now", "затори", "пробки"]:
+    if text in ["🚗 Затори зараз", "/now"] or normalized_cmd in ["затори зараз", "затори", "пробки"]:
         now = datetime.now(KYIV)
         direction = "morning" if now.hour < 13 else "evening"
-        send_message(chat_id, "🔍 Отримую актуальні дані про затори у Waze...")
+        prefix = f"🎤 <i>Розпізнано: «{html.escape(voice_transcript)}»</i>\n\n" if voice_transcript else ""
+        send_message(chat_id, f"{prefix}🔍 Отримую актуальні дані про затори у Waze...")
         threading.Thread(
             target=lambda: asyncio.run(run_commute_check(direction=direction)),
             daemon=True,
         ).start()
         return
 
-    if text in ["🌅 На роботу", "/morning"]:
-        send_message(chat_id, "🔍 Перевіряю маршрут: Дім ➡️ Робота...")
+    if text in ["🌅 На роботу", "/morning"] or normalized_cmd in ["на роботу"]:
+        prefix = f"🎤 <i>Розпізнано: «{html.escape(voice_transcript)}»</i>\n\n" if voice_transcript else ""
+        send_message(chat_id, f"{prefix}🔍 Перевіряю маршрут: Дім ➡️ Робота...")
         threading.Thread(
             target=lambda: asyncio.run(run_commute_check(direction="morning")),
             daemon=True,
         ).start()
         return
 
-    if text in ["🌇 Додому", "/evening"]:
-        send_message(chat_id, "🔍 Перевіряю маршрут: Робота ➡️ Дім...")
+    if text in ["🌇 Додому", "/evening"] or normalized_cmd in ["додому"]:
+        prefix = f"🎤 <i>Розпізнано: «{html.escape(voice_transcript)}»</i>\n\n" if voice_transcript else ""
+        send_message(chat_id, f"{prefix}🔍 Перевіряю маршрут: Робота ➡️ Дім...")
         threading.Thread(
             target=lambda: asyncio.run(run_commute_check(direction="evening")),
             daemon=True,
@@ -288,7 +330,13 @@ def handle_incoming_message(msg: dict):
         return
 
     # Перегляд нагадувань
-    if text in ["📋 Мої нагадування", "/list", "/reminders", "список"]:
+    if text in ["📋 Мої нагадування", "/list", "/reminders"] or normalized_cmd in [
+        "мої нагадування",
+        "список",
+        "список нагадувань",
+    ]:
+        if voice_transcript:
+            send_message(chat_id, f"🎤 <i>Розпізнано: «{html.escape(voice_transcript)}»</i>")
         handle_list_reminders(chat_id)
         return
 
@@ -298,7 +346,80 @@ def handle_incoming_message(msg: dict):
         return
 
     # Будь-який інший текст обробляємо як нагадування
-    handle_reminder_text(chat_id, text)
+    handle_reminder_text(chat_id, text, voice_transcript=voice_transcript)
+
+
+def handle_voice_message(chat_id: int, file_id: str, input_ext: str = "ogg"):
+    """Фонова обробка голосового повідомлення або аудіофайлу."""
+    send_chat_action(chat_id, "typing")
+    try:
+        transcript = transcribe_telegram_voice(
+            file_id=file_id,
+            bot_token=TELEGRAM_BOT_TOKEN,
+            input_ext=input_ext,
+            language="uk-UA",
+        )
+        logger.info(f"Розпізнано голосове від {chat_id}: {transcript}")
+        process_user_text(chat_id, transcript, voice_transcript=transcript)
+    except VoiceUnintelligibleError:
+        send_message(
+            chat_id,
+            "🎙 <b>Не вдалося розпізнати слова в голосовому повідомленні.</b>\n\n"
+            "Спробуйте сказати трохи чіткіше, наприклад:\n"
+            "• <i>«Нагадай через 40 хвилин випити ліки»</i>\n"
+            "• <i>«Нагадай завтра о 10:00 купити каву»</i>",
+            reply_markup=MAIN_KEYBOARD,
+        )
+    except VoiceTranscriptionError as e:
+        logger.error(f"Помилка голосового повідомлення: {e}")
+        send_message(
+            chat_id,
+            f"⚠️ <b>Не вдалося обробити голосове повідомлення:</b>\n<code>{html.escape(str(e))}</code>",
+            reply_markup=MAIN_KEYBOARD,
+        )
+    except Exception as e:
+        logger.error(f"Непередбачена помилка обробки голосу: {e}")
+        send_message(
+            chat_id,
+            "⚠️ Виникла помилка під час розпізнавання голосу. Спробуйте ще раз.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+
+
+def handle_incoming_message(msg: dict):
+    chat = msg.get("chat", {})
+    chat_id = chat.get("id")
+    if not chat_id:
+        return
+
+    voice = msg.get("voice")
+    if voice and voice.get("file_id"):
+        logger.info(f"Отримано голосове повідомлення від {chat_id} ({voice.get('duration', '?')} с)")
+        threading.Thread(
+            target=handle_voice_message,
+            args=(chat_id, voice["file_id"], "ogg"),
+            daemon=True,
+        ).start()
+        return
+
+    audio = msg.get("audio")
+    if audio and audio.get("file_id"):
+        file_name = audio.get("file_name", "")
+        ext = file_name.rsplit(".", 1)[-1] if "." in file_name else "mp3"
+        logger.info(f"Отримано аудіофайл від {chat_id} ({ext})")
+        threading.Thread(
+            target=handle_voice_message,
+            args=(chat_id, audio["file_id"], ext),
+            daemon=True,
+        ).start()
+        return
+
+    text = msg.get("text", "").strip()
+    if not text:
+        return
+
+    logger.info(f"Отримано повідомлення від {chat_id}: {text}")
+    process_user_text(chat_id, text)
 
 
 def reminder_scheduler_loop():
